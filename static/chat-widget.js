@@ -34,7 +34,8 @@
             loginFailed: "Unable to connect. Please try again later.",
             sendFailed: "Message failed to send. Please try again.",
             uploadFailed: "Image failed to send. Please try again.",
-            pollFailed: "Unable to retrieve support messages right now."
+            pollFailed: "Unable to retrieve support messages right now.",
+            rateLimited: "You're sending messages too fast. Please wait a moment and try again."
         },
         de: {
             launcher: "Online-Support",
@@ -58,7 +59,8 @@
             loginFailed: "Verbindung fehlgeschlagen. Bitte versuchen Sie es später erneut.",
             sendFailed: "Nachricht konnte nicht gesendet werden. Bitte versuchen Sie es erneut.",
             uploadFailed: "Bild konnte nicht gesendet werden. Bitte versuchen Sie es erneut.",
-            pollFailed: "Supportnachrichten können derzeit nicht abgerufen werden."
+            pollFailed: "Supportnachrichten können derzeit nicht abgerufen werden.",
+            rateLimited: "Sie senden Nachrichten zu schnell. Bitte warten Sie einen Moment."
         },
         es: {
             launcher: "Soporte en línea",
@@ -82,7 +84,8 @@
             loginFailed: "No se pudo conectar. Inténtalo de nuevo más tarde.",
             sendFailed: "No se pudo enviar el mensaje. Inténtalo de nuevo.",
             uploadFailed: "No se pudo enviar la imagen. Inténtalo de nuevo.",
-            pollFailed: "No se pueden obtener los mensajes de soporte en este momento."
+            pollFailed: "No se pueden obtener los mensajes de soporte en este momento.",
+            rateLimited: "Estás enviando mensajes demasiado rápido. Espera un momento e inténtalo de nuevo."
         },
         ja: {
             launcher: "オンラインサポート",
@@ -106,7 +109,8 @@
             loginFailed: "接続できませんでした。しばらくしてからもう一度お試しください。",
             sendFailed: "メッセージを送信できませんでした。もう一度お試しください。",
             uploadFailed: "画像を送信できませんでした。もう一度お試しください。",
-            pollFailed: "現在、サポートからのメッセージを取得できません。"
+            pollFailed: "現在、サポートからのメッセージを取得できません。",
+            rateLimited: "メッセージの送信が速すぎます。少し待ってからもう一度お試しください。"
         },
         "zh-CN": {
             launcher: "在线客服",
@@ -130,7 +134,8 @@
             loginFailed: "连接客服失败，请稍后重试",
             sendFailed: "消息发送失败，请稍后重试",
             uploadFailed: "图片发送失败，请稍后重试",
-            pollFailed: "暂时无法获取客服消息"
+            pollFailed: "暂时无法获取客服消息",
+            rateLimited: "发送太频繁，请稍等片刻再试"
         },
         "zh-TW": {
             launcher: "線上客服",
@@ -154,7 +159,8 @@
             loginFailed: "連線客服失敗，請稍後再試",
             sendFailed: "訊息傳送失敗，請稍後再試",
             uploadFailed: "圖片傳送失敗，請稍後再試",
-            pollFailed: "暫時無法取得客服訊息"
+            pollFailed: "暫時無法取得客服訊息",
+            rateLimited: "傳送太頻繁，請稍等片刻再試"
         }
     };
     var locale = resolveLocale(window.navigator.languages, window.navigator.language);
@@ -377,7 +383,7 @@
             messageInput.value = "";
             await pollMessages();
         } catch (error) {
-            showNotice(t("sendFailed"));
+            showNotice(error.status === 429 ? t("rateLimited") : t("sendFailed"));
         } finally {
             sendButton.disabled = false;
             messageInput.focus();
@@ -400,7 +406,7 @@
             });
             await pollMessages();
         } catch (error) {
-            showNotice(t("uploadFailed"));
+            showNotice(error.status === 429 ? t("rateLimited") : t("uploadFailed"));
         } finally {
             fileInput.value = "";
         }
@@ -472,15 +478,24 @@
 
     async function request(path, options) {
         var response = await fetch(apiBase + path, options || {});
-        if (!response.ok) {
-            throw new Error("HTTP " + response.status);
+        var data = null;
+        try {
+            data = await response.json();
+        } catch (error) {
+            data = null;
         }
-        var data = await response.json();
-        if (data.success === false) {
+        if (!response.ok) {
+            var failure = new Error(
+                (data && data.detail) || (data && data.error) || "HTTP " + response.status
+            );
+            failure.status = response.status;
+            throw failure;
+        }
+        if (data && data.success === false) {
             throw new Error(data.error || "Request failed");
         }
         hideNotice();
-        return data;
+        return data || {};
     }
 
     function showNotice(message) {

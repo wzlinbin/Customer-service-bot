@@ -236,7 +236,10 @@ async function readObject(request: Request): Promise<Record<string, unknown>> {
   return value as Record<string, unknown>;
 }
 
-async function handleLogin(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+// New visitors are not announced in Telegram on purpose: every widget session
+// produces a login, so the notification is noise. The first message still
+// carries the nickname and session ID to the admin.
+async function handleLogin(request: Request, env: Env): Promise<Response> {
   const body = await readObject(request);
   const sessionId = validateSessionId(body.session_id, env);
   const nickname = validateText(
@@ -253,15 +256,28 @@ async function handleLogin(request: Request, env: Env, ctx: ExecutionContext): P
   )
     .bind(sessionId, nickname)
     .run();
-  background(
-    ctx,
-    telegramRequest(env, "sendMessage", {
-      chat_id: env.TG_ADMIN_ID,
-      text: `<b>新客户接入</b>\n称呼: ${escapeTelegramHtml(nickname)}\nID: ${sessionId}`,
-      parse_mode: "HTML",
-    }),
-  );
   return json({ success: true });
+}
+
+function clientIp(request: Request): string {
+  return request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+}
+
+async function enforceRateLimit(request: Request, env: Env): Promise<string> {
+  const maximum = intSetting(env.CHAT_RATE_LIMIT_MAX_MESSAGES, 10, 1000);
+  const windowSeconds = intSetting(env.CHAT_RATE_LIMIT_WINDOW_SECONDS, 60, 3600);
+  const ip = clientIp(request);
+  const recent = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM chat_msgs
+     WHERE direction = 'in' AND client_ip = ? AND created_at >= datetime('now', ?)`,
+  )
+    .bind(ip, `-${windowSeconds} seconds`)
+    .first<{ total: number }>();
+  if ((recent?.total ?? 0) >= maximum) {
+    console.log(JSON.stringify({ event: "chat_rate_limited", ip, total: recent?.total }));
+    throw new HttpError(429, "Too many messages. Please slow down.");
+  }
+  return ip;
 }
 
 async function handleSend(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -272,14 +288,15 @@ async function handleSend(request: Request, env: Env, ctx: ExecutionContext): Pr
     "content",
     intSetting(env.CHAT_MAX_MESSAGE_LENGTH, 2000, 10000),
   );
+  const ip = await enforceRateLimit(request, env);
   const session = await env.DB.prepare("SELECT nickname FROM chat_sessions WHERE session_id = ?")
     .bind(sessionId)
     .first<{ nickname: string }>();
   const nickname = session?.nickname ?? "未知用户";
   await env.DB.prepare(
-    "INSERT INTO chat_msgs (session_id, direction, content) VALUES (?, 'in', ?)",
+    "INSERT INTO chat_msgs (session_id, direction, content, client_ip) VALUES (?, 'in', ?, ?)",
   )
-    .bind(sessionId, content)
+    .bind(sessionId, content, ip)
     .run();
   background(
     ctx,
@@ -308,15 +325,16 @@ async function handleUpload(request: Request, env: Env, ctx: ExecutionContext): 
   }
   const maximum = intSetting(env.CHAT_MAX_UPLOAD_BYTES, 10 * 1024 * 1024);
   if (file.size > maximum) throw new HttpError(413, "Image is too large");
+  const ip = await enforceRateLimit(request, env);
 
   const session = await env.DB.prepare("SELECT nickname FROM chat_sessions WHERE session_id = ?")
     .bind(sessionId)
     .first<{ nickname: string }>();
   const nickname = session?.nickname ?? "未知用户";
   await env.DB.prepare(
-    "INSERT INTO chat_msgs (session_id, direction, content) VALUES (?, 'in', ?)",
+    "INSERT INTO chat_msgs (session_id, direction, content, client_ip) VALUES (?, 'in', ?, ?)",
   )
-    .bind(sessionId, "[发送了一张图片]")
+    .bind(sessionId, "[发送了一张图片]", ip)
     .run();
 
   const telegramForm = new FormData();
@@ -457,7 +475,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
 
   let response: Response;
   if (request.method === "POST" && url.pathname === "/api/chat/login") {
-    response = await handleLogin(request, env, ctx);
+    response = await handleLogin(request, env);
   } else if (request.method === "POST" && url.pathname === "/api/chat/send") {
     response = await handleSend(request, env, ctx);
   } else if (request.method === "POST" && url.pathname === "/api/chat/upload") {
