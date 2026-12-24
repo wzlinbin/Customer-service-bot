@@ -56,6 +56,23 @@ npm run cf:deploy
 
 客服脚本 `/static/chat-widget.js` 和 `/api/chat/*` 需要 `X-API-Key`。网站应通过同源服务端代理加载脚本、转发 API 请求并添加密钥，浏览器中不放共享密钥。脚本的 `data-api-base` 指向网站代理路径。
 
+## 访客发送限流
+
+Worker 对每个访客 IP 和每个会话分别检查最近的发送记录。默认 10 秒内最多 3 条，60 秒内最多 10 条。文字和图片合计，任一限制达到上限后，新消息返回 HTTP 429，不入库、不通知 Telegram。旧消息移出时间窗口后自动恢复。客服回复和访客轮询不占额度。
+
+可在 `wrangler.jsonc` 的 `vars` 中调整两组参数，然后重新部署 Worker。
+
+| 限制 | 时间窗口（秒） | 条数上限 |
+| --- | --- | --- |
+| 短时连发 | `CHAT_BURST_WINDOW_SECONDS` | `CHAT_BURST_MAX_MESSAGES` |
+| 持续发送 | `CHAT_RATE_LIMIT_WINDOW_SECONDS` | `CHAT_RATE_LIMIT_MAX_MESSAGES` |
+
+**先更新网站代理，再部署 Worker。** 转发 `/api/chat/send` 和 `/api/chat/upload` 时，代理须丢弃浏览器传入的 `X-Chat-Client-IP`，用可信来源解析出的访客 IP 覆盖该请求头。未提供有效地址时，Worker 回退到 `CF-Connecting-IP`，这可能导致所有访客共用代理出口的额度。同一公网 IP 下的访客也会共享 IP 额度。
+
+Sub2API 示例见 `integrations/sub2api/sub2api-customer-service.patch`。已接入的网站只需合并代理的访客 IP 转发改动并重新部署。请将 Gin 的可信代理范围限定为实际的上游代理，直连时使用 `SetTrustedProxies(nil)`，避免用户自行指定转发地址。
+
+运行 `npm test` 可在本地验证并发限流、图文混发和额度恢复。测试使用临时数据库和模拟的 Telegram 服务。
+
 ## 日常更新
 
 在项目目录运行：

@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const TELEGRAM_SESSION_PATTERN = /ID: ([A-Za-z0-9_-]+)/;
 const encoder = new TextEncoder();
@@ -260,24 +262,54 @@ async function handleLogin(request: Request, env: Env): Promise<Response> {
 }
 
 function clientIp(request: Request): string {
+  // Only the authenticated site proxy may supply this header. It must overwrite
+  // any browser value with the visitor address from its trusted proxy chain.
+  const visitor = request.headers.get("X-Chat-Client-IP")?.trim();
+  if (visitor && isIP(visitor)) return visitor;
   return request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
 }
 
-async function enforceRateLimit(request: Request, env: Env): Promise<string> {
+async function storeIncomingMessage(
+  request: Request,
+  env: Env,
+  sessionId: string,
+  content: string,
+): Promise<string> {
   const maximum = intSetting(env.CHAT_RATE_LIMIT_MAX_MESSAGES, 10, 1000);
   const windowSeconds = intSetting(env.CHAT_RATE_LIMIT_WINDOW_SECONDS, 60, 3600);
-  const ip = clientIp(request);
-  const recent = await env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM chat_msgs
-     WHERE direction = 'in' AND client_ip = ? AND created_at >= datetime('now', ?)`,
+  const burstMaximum = intSetting(env.CHAT_BURST_MAX_MESSAGES, 3, 1000);
+  const burstSeconds = intSetting(env.CHAT_BURST_WINDOW_SECONDS, 10, 3600);
+
+  // Keep both checks and the write in one statement so concurrent sends and
+  // uploads cannot claim the same remaining slot. Count each scope separately.
+  const result = await env.DB.prepare(
+    `INSERT INTO chat_msgs (session_id, direction, content, client_ip)
+     SELECT ?1, 'in', ?2, ?3
+     WHERE (
+       SELECT COUNT(*) FILTER (WHERE created_at >= datetime('now', ?4)) < ?5
+          AND COUNT(*) FILTER (WHERE created_at >= datetime('now', ?6)) < ?7
+       FROM chat_msgs
+       WHERE direction = 'in' AND client_ip = ?3 AND created_at >= datetime('now', ?8)
+     ) AND (
+       SELECT COUNT(*) FILTER (WHERE created_at >= datetime('now', ?4)) < ?5
+          AND COUNT(*) FILTER (WHERE created_at >= datetime('now', ?6)) < ?7
+       FROM chat_msgs
+       WHERE direction = 'in' AND session_id = ?1 AND created_at >= datetime('now', ?8)
+     )
+     RETURNING (SELECT nickname FROM chat_sessions WHERE session_id = ?1) AS nickname`,
   )
-    .bind(ip, `-${windowSeconds} seconds`)
-    .first<{ total: number }>();
-  if ((recent?.total ?? 0) >= maximum) {
-    console.log(JSON.stringify({ event: "chat_rate_limited", ip, total: recent?.total }));
+    .bind(
+      sessionId, content, clientIp(request),
+      `-${windowSeconds} seconds`, maximum,
+      `-${burstSeconds} seconds`, burstMaximum,
+      `-${Math.max(windowSeconds, burstSeconds)} seconds`,
+    )
+    .first<{ nickname: string | null }>();
+  if (!result) {
+    console.log(JSON.stringify({ event: "chat_rate_limited" }));
     throw new HttpError(429, "Too many messages. Please slow down.");
   }
-  return ip;
+  return result.nickname ?? "未知用户";
 }
 
 async function handleSend(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -288,16 +320,7 @@ async function handleSend(request: Request, env: Env, ctx: ExecutionContext): Pr
     "content",
     intSetting(env.CHAT_MAX_MESSAGE_LENGTH, 2000, 10000),
   );
-  const ip = await enforceRateLimit(request, env);
-  const session = await env.DB.prepare("SELECT nickname FROM chat_sessions WHERE session_id = ?")
-    .bind(sessionId)
-    .first<{ nickname: string }>();
-  const nickname = session?.nickname ?? "未知用户";
-  await env.DB.prepare(
-    "INSERT INTO chat_msgs (session_id, direction, content, client_ip) VALUES (?, 'in', ?, ?)",
-  )
-    .bind(sessionId, content, ip)
-    .run();
+  const nickname = await storeIncomingMessage(request, env, sessionId, content);
   background(
     ctx,
     telegramRequest(env, "sendMessage", {
@@ -325,17 +348,7 @@ async function handleUpload(request: Request, env: Env, ctx: ExecutionContext): 
   }
   const maximum = intSetting(env.CHAT_MAX_UPLOAD_BYTES, 10 * 1024 * 1024);
   if (file.size > maximum) throw new HttpError(413, "Image is too large");
-  const ip = await enforceRateLimit(request, env);
-
-  const session = await env.DB.prepare("SELECT nickname FROM chat_sessions WHERE session_id = ?")
-    .bind(sessionId)
-    .first<{ nickname: string }>();
-  const nickname = session?.nickname ?? "未知用户";
-  await env.DB.prepare(
-    "INSERT INTO chat_msgs (session_id, direction, content, client_ip) VALUES (?, 'in', ?, ?)",
-  )
-    .bind(sessionId, "[发送了一张图片]", ip)
-    .run();
+  const nickname = await storeIncomingMessage(request, env, sessionId, "[发送了一张图片]");
 
   const telegramForm = new FormData();
   telegramForm.set("chat_id", env.TG_ADMIN_ID);
@@ -470,7 +483,6 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   if (isChatApi || isWidgetAsset) {
     const unauthorized = await authorizeChatRequest(request, env);
     if (unauthorized) return withCors(unauthorized, origin);
-    if (isChatApi) background(ctx, ensureTelegramWebhook(env));
   }
 
   let response: Response;
@@ -494,6 +506,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   } else {
     response = json({ detail: "Not Found" }, 404);
   }
+  if (isChatApi && response.ok) background(ctx, ensureTelegramWebhook(env));
   return isChatApi ? withCors(response, origin) : response;
 }
 

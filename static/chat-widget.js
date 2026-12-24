@@ -453,6 +453,9 @@
             var data = await request(
                 "/api/chat/poll?session_id=" + encodeURIComponent(sessionId)
             );
+            if (notice.textContent === t("pollFailed")) {
+                hideNotice();
+            }
             (data.messages || []).forEach(function (message) {
                 if (!knownMessageIds.has(message.id)) {
                     knownMessageIds.add(message.id);
@@ -463,7 +466,9 @@
                 }
             });
         } catch (error) {
-            showNotice(t("pollFailed"));
+            if (!notice.textContent) {
+                showNotice(t("pollFailed"));
+            }
         }
     }
 
@@ -494,7 +499,6 @@
         if (data && data.success === false) {
             throw new Error(data.error || "Request failed");
         }
-        hideNotice();
         return data || {};
     }
 

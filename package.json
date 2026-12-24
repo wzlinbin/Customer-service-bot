@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
+    "test": "node tests/test_widget_i18n.js && node --test tests/test_worker_rate_limit.js",
     "cf:dev": "wrangler dev",
     "cf:deploy": "wrangler deploy",
     "cf:check": "tsc --noEmit && wrangler deploy --dry-run",
@@ -12,6 +13,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.4.0",
+    "esbuild": "0.28.1",
+    "miniflare": "5.20260828.0-alpha",
     "typescript": "7.0.2",
     "wrangler": "4.127.1"
   }

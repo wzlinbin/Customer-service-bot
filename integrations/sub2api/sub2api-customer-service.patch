@@ -12,10 +12,10 @@ index c7ac774..3fc040e 100644
  	routes.RegisterModelPlazaRoutes(v1, h, optionalJWTAuth, settingService, panelRateLimiter)
 diff --git a/backend/internal/server/routes/customer_service.go b/backend/internal/server/routes/customer_service.go
 new file mode 100644
-index 0000000..3c14f29
+index 0000000..7973a6c
 --- /dev/null
 +++ b/backend/internal/server/routes/customer_service.go
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,197 @@
 +package routes
 +
 +import (
@@ -23,6 +23,7 @@ index 0000000..3c14f29
 +	"errors"
 +	"io"
 +	"log/slog"
++	"net"
 +	"net/http"
 +	"net/url"
 +	"os"
@@ -153,6 +154,12 @@ index 0000000..3c14f29
 +			request.Header.Set("Accept", accept)
 +		}
 +		request.Header.Set("X-API-Key", p.apiKey)
++		// Use the server's trusted proxy configuration, never a browser-supplied chat header.
++		if upstreamPath == "/api/chat/send" || upstreamPath == "/api/chat/upload" {
++			if ip := net.ParseIP(c.ClientIP()); ip != nil {
++				request.Header.Set("X-Chat-Client-IP", ip.String())
++			}
++		}
 +
 +		response, err := p.client.Do(request)
 +		if err != nil {
@@ -208,10 +215,10 @@ index 0000000..3c14f29
 +}
 diff --git a/backend/internal/server/routes/customer_service_test.go b/backend/internal/server/routes/customer_service_test.go
 new file mode 100644
-index 0000000..0f44d4e
+index 0000000..33c35e8
 --- /dev/null
 +++ b/backend/internal/server/routes/customer_service_test.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,141 @@
 +package routes
 +
 +import (
@@ -236,6 +243,7 @@ index 0000000..0f44d4e
 +			w.Header().Set("Content-Type", "text/javascript")
 +			_, _ = w.Write([]byte("window.widgetLoaded = true;"))
 +		case "/api/chat/send":
++			require.Equal(t, "192.0.2.40", r.Header.Get("X-Chat-Client-IP"))
 +			require.Equal(t, http.MethodPost, r.Method)
 +			require.Equal(t, "session_id=u_1", r.URL.RawQuery)
 +			body, err := io.ReadAll(r.Body)
@@ -253,6 +261,7 @@ index 0000000..0f44d4e
 +	t.Setenv(customerServiceAPIKeyEnv, "shared-secret")
 +
 +	router := gin.New()
++	require.NoError(t, router.SetTrustedProxies(nil))
 +	RegisterCustomerServiceRoutes(router, nil)
 +
 +	t.Run("widget", func(t *testing.T) {
@@ -274,6 +283,9 @@ index 0000000..0f44d4e
 +			strings.NewReader(`{"content":"hello"}`),
 +		)
 +		request.Header.Set("Content-Type", "application/json")
++		request.RemoteAddr = "192.0.2.40:12345"
++		request.Header.Set("X-Chat-Client-IP", "192.0.2.41")
++		request.Header.Set("X-Forwarded-For", "192.0.2.42")
 +		router.ServeHTTP(recorder, request)
 +
 +		require.Equal(t, http.StatusOK, recorder.Code)
@@ -435,13 +447,12 @@ index 68a51e7..4e13ccd 100644
        - UPDATE_GITHUB_TOKEN=${UPDATE_GITHUB_TOKEN:-}
        - ALIPAY_MOBILE_PRECREATE_DEEP_LINK=${ALIPAY_MOBILE_PRECREATE_DEEP_LINK:-}
 diff --git a/frontend/index.html b/frontend/index.html
-index 245db62..35543a2 100644
 --- a/frontend/index.html
 +++ b/frontend/index.html
 @@ -9,5 +9,6 @@
    <body>
      <div id="app"></div>
      <script type="module" src="/src/main.ts"></script>
-+    <script src="/customer-service/chat-widget.js?v=20260811-1" data-api-base="/customer-service" defer></script>
++    <script src="/customer-service/chat-widget.js?v=20261224-1" data-api-base="/customer-service" defer></script>
    </body>
  </html>
